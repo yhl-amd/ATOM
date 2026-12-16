@@ -19,6 +19,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
 
+from atom.model_engine.muse_admission_policy import STREAM_INTERVAL
+
 from atom.model_engine.sequence import new_token_ids
 
 from .protocol import raise_for_server_abort
@@ -417,6 +419,8 @@ class StreamOutputCollector:
         self.request_id = request_id
         self._pending: dict[Any, dict] = {}
         self._ready = Event()
+        self._unpublished = {}
+        self._started = set()
 
     def put_nowait(self, payload: dict | tuple[int, dict]) -> None:
         """Accept one prepared chunk. Called on the event loop, never off it."""
@@ -424,16 +428,28 @@ class StreamOutputCollector:
             tag, chunk = payload
         else:
             tag, chunk = None, payload
-        waiting = self._pending.get(tag)
-        if waiting is None:
-            # A merge extends this list, so it has to be ours. The scheduler
-            # already copies per step, but that is too far away to rely on.
-            chunk["token_ids"] = list(chunk.get("token_ids") or ())
+        buffered = self._unpublished.get(tag)
+        if buffered is None:
+            buffered = dict(chunk)
+            buffered["token_ids"] = list(chunk.get("token_ids") or ())
             if chunk.get("logprobs") is not None:
-                chunk["logprobs"] = list(chunk["logprobs"])
-            self._pending[tag] = chunk
+                buffered["logprobs"] = list(chunk["logprobs"])
+            self._unpublished[tag] = buffered
         else:
-            merge_chunk(waiting, chunk)
+            merge_chunk(buffered, chunk)
+        count = len(buffered["token_ids"])
+        if not (
+            buffered.get("finished")
+            or (count and tag not in self._started)
+            or count >= STREAM_INTERVAL
+        ):
+            return
+        self._started.add(tag)
+        del self._unpublished[tag]
+        if tag in self._pending:
+            merge_chunk(self._pending[tag], buffered)
+        else:
+            self._pending[tag] = buffered
         self._ready.set()
 
     async def get(self) -> dict | tuple[int, dict]:

@@ -5,6 +5,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from math import inf
 
+from atom.model_engine.swa_window_checkpoint import WindowRestoreOp, WindowStoreOp
+
 from atom.model_engine.page_unit_checkpoint import (
     CheckpointRestoreOp,
     CheckpointStoreOp,
@@ -274,6 +276,9 @@ class StateMaintenanceOps:
     # (source, destination) paged blocks whose whole content is copied before
     # the batch: a private block demoted into the shared part of a split pool.
     block_copies: tuple[tuple[int, int], ...] = ()
+    # SWA windows scattered into PAGE units and gathered back into window pages (`swa_window_checkpoint.py`): the stores before the restores
+    window_stores: tuple[WindowStoreOp, ...] = ()
+    window_restores: tuple[WindowRestoreOp, ...] = ()
 
     @property
     def empty(self) -> bool:
@@ -282,6 +287,8 @@ class StateMaintenanceOps:
             or self.checkpoint_stores
             or self.checkpoint_restores
             or self.block_copies
+            or self.window_stores
+            or self.window_restores
         )
 
 
