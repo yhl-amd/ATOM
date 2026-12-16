@@ -68,6 +68,14 @@ class _RecordingLoop:
         return rounds
 
 
+@pytest.fixture(autouse=True)
+def _deliver_every_chunk(monkeypatch):
+    """These tests exercise the collector's merge and detokenizer logic, which needs
+    every put visible to ``get()``; the coalescing threshold is pinned by the
+    ``test_stream_interval_*`` tests, which set it themselves."""
+    monkeypatch.setattr(streaming_dispatch, "STREAM_INTERVAL", 0)
+
+
 def _resolve(coro):
     """Drive a coroutine that must complete without ever suspending."""
     try:
@@ -524,6 +532,54 @@ def test_merging_is_identical_to_unmerged_delivery():
         assert tokens == reference_tokens
         # Merging must never duplicate or swallow the end of the stream.
         assert terminal == 1
+
+
+def test_stream_interval_publishes_the_first_chunk_at_once(monkeypatch):
+    monkeypatch.setattr(streaming_dispatch, "STREAM_INTERVAL", 4)
+    collector = StreamOutputCollector("request-1")
+    collector.put_nowait({"token_ids": [1], "text": "a"})
+
+    assert _resolve(collector.get())["token_ids"] == [1]
+
+
+def test_stream_interval_holds_later_chunks_until_it_is_reached_or_the_stream_ends(
+    monkeypatch,
+):
+    monkeypatch.setattr(streaming_dispatch, "STREAM_INTERVAL", 3)
+    collector = StreamOutputCollector("request-1")
+    collector.put_nowait({"token_ids": [1], "text": "a"})
+    _resolve(collector.get())
+
+    collector.put_nowait({"token_ids": [2], "text": "b"})
+    collector.put_nowait({"token_ids": [3], "text": "c"})
+    assert not collector._pending
+    collector.put_nowait({"token_ids": [4], "text": "d"})
+    chunk = _resolve(collector.get())
+    assert chunk["token_ids"] == [2, 3, 4]
+    assert chunk["text"] == "bcd"
+
+    collector.put_nowait({"token_ids": [5], "text": "e"})
+    assert not collector._pending
+    collector.put_nowait({"token_ids": [6], "text": "f", "finished": True})
+    chunk = _resolve(collector.get())
+    assert chunk["token_ids"] == [5, 6]
+    assert chunk["finished"] is True
+
+
+def test_stream_interval_counts_each_fanout_sibling_on_its_own(monkeypatch):
+    monkeypatch.setattr(streaming_dispatch, "STREAM_INTERVAL", 2)
+    collector = StreamOutputCollector("request-1")
+    collector.put_nowait((0, {"token_ids": [1], "text": "a"}))
+    collector.put_nowait((1, {"token_ids": [9], "text": "x"}))
+    assert [_resolve(collector.get())[0] for _ in range(2)] == [0, 1]
+
+    collector.put_nowait((0, {"token_ids": [2], "text": "b"}))
+    collector.put_nowait((1, {"token_ids": [8], "text": "y"}))
+    assert not collector._pending
+    collector.put_nowait((0, {"token_ids": [3], "text": "c"}))
+    tag, chunk = _resolve(collector.get())
+    assert (tag, chunk["token_ids"]) == (0, [2, 3])
+    assert not collector._pending
 
 
 def test_a_step_is_delivered_in_a_single_loop_callback():

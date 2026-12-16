@@ -11,7 +11,7 @@ import pathlib
 
 import pytest
 
-from atom.entrypoints.openai import api_server, serving_chat
+from atom.entrypoints.openai import api_server, serving_chat, streaming_dispatch
 from atom.entrypoints.openai.protocol import (
     openai_stop_reason,
     openai_stop_reason_with_calls,
@@ -324,6 +324,11 @@ class TestCreateChatChunkWithIndex:
 
 
 class TestStreamingRoleChunkContent:
+    @pytest.fixture(autouse=True)
+    def _deliver_every_chunk(self, monkeypatch):
+        # The role-announcement chunks here carry no tokens; deliver every put.
+        monkeypatch.setattr(streaming_dispatch, "STREAM_INTERVAL", 0)
+
     """End-to-end regression test for the streamed role-announcement chunk.
 
     The unit test above (test_role_chunk_includes_empty_content) only checks

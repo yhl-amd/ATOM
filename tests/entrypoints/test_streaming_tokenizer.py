@@ -8,6 +8,7 @@ import pytest
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
+from atom.entrypoints.openai import streaming_dispatch
 from atom.entrypoints.openai.streaming_dispatch import (
     IncrementalStreamDetokenizer,
     StreamBatchDispatcher,
@@ -22,6 +23,13 @@ _TEXTS = (
     "def f(x):\n    return x + 1  # comment\n",
     "Hello <special> world! <special>",
 )
+
+
+@pytest.fixture(autouse=True)
+def _deliver_every_chunk(monkeypatch):
+    """The merge and detokenizer logic is under test here, and it needs every put
+    visible to ``get()``; the coalescing threshold has its own tests."""
+    monkeypatch.setattr(streaming_dispatch, "STREAM_INTERVAL", 0)
 
 
 @pytest.fixture(scope="module")
