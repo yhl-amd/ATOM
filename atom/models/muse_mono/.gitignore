@@ -1,0 +1,4 @@
+!*.so
+!v2/*.so
+!draft/*.so
+!host/*.so
