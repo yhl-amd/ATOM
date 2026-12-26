@@ -1646,6 +1646,11 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         super().finish_decode(
             batch, attn_metadata, running_bs, running_tokens, max_seqlen_q
         )
+        rt = getattr(self, "_muse_host_rt", None)
+        if rt is not None and rt.finish_decode_post(
+            self, batch, attn_metadata, running_bs, running_tokens, max_seqlen_q
+        ):
+            return
         max_seqlen_k = attn_metadata.max_seqlen_k
         if self.block_size in (256, 1024):
             for name, value in self.set_aiter_persistent_worker_buffers(

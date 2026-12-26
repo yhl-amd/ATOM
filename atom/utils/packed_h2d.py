@@ -207,6 +207,11 @@ class PackedCopy:
 
     def submit(self, counts):
         """Enqueue copies and return whether the packed arena is borrowed."""
+        fast = getattr(self, "_muse_fast_submit", None)
+        if fast is not None:
+            out = fast(counts)
+            if out is not None:
+                return out
         active = [i for i, count in enumerate(counts) if count]
         if len(active) == 1:
             # A single live member already takes one DMA; no packing/scatter.
@@ -262,6 +267,7 @@ class PackedCopy:
         the plans."""
         plans = self.plans
         self.plans = [None] * len(self.members)
+        self._muse_fast_state = None
         del self.submit
         active = [i for i, count in enumerate(counts) if count]
         if len(active) == 1:

@@ -775,6 +775,9 @@ class tokenIDProcessor:
             batch.total_tokens_num,
             bs * self.draft_tokens_per_seq,
         )
+        rt = getattr(self, "_muse_host_rt", None)
+        if rt is not None:
+            rt.input_ids_begin(self)
         input_ids, locs = self._stage_input_ids(batch, max_seqlen_q, publication_group)
         self.carries_over = locs is not None
         # The speculative status queue is filled in postprocess but drained here, so a
@@ -914,7 +917,9 @@ class tokenIDProcessor:
         src_np[deferred_curr_indices] = deferred_prev_indices
         group = publication_group
         group.set_counts({"input_ids": total_tokens, "decode_src": bs, "batch_info": 3})
-        group.publish()
+        rt = getattr(self, "_muse_host_rt", None)
+        if rt is None or not rt.skip_group_publish(group):
+            group.publish()
         # How wide the forward reads: a replayed decode graph takes a fixed
         # `running_bs * tokens_per_seq` whatever the batch scheduled, and `bs`
         # sits between two captured buckets on most steps -- a 65-request batch
@@ -926,19 +931,31 @@ class tokenIDProcessor:
             )
             if gbs is not None:
                 fill_to = max(fill_to, int(gbs) * tokens_per_seq)
-        fill_deferred_decode_ids(
-            (
-                self.input_ids.gpu[total_tokens_prefill:]
-                if total_tokens_prefill
-                else self.input_ids.gpu
-            ),
-            self.runner.forward_vars["cu_seqlens_q"].gpu[: bs + 1],
-            self.decode_src.gpu[:bs],
-            self.prev_token_ids,
-            self.draft_token_ids if self.pre_num_decode_token_per_seq > 1 else None,
-            max_tokens_per_seq=int(lens.max()) if bs else 1,
-            width=fill_to,
+        fill_out = (
+            self.input_ids.gpu[total_tokens_prefill:]
+            if total_tokens_prefill
+            else self.input_ids.gpu
         )
+        fill_cu = self.runner.forward_vars["cu_seqlens_q"].gpu[: bs + 1]
+        fill_src = self.decode_src.gpu[:bs]
+        fill_prev = self.prev_token_ids
+        fill_draft = (
+            self.draft_token_ids if self.pre_num_decode_token_per_seq > 1 else None
+        )
+        fill_max = int(lens.max()) if bs else 1
+        rt = getattr(self, "_muse_host_rt", None)
+        if rt is None or not rt.defer_fill_decode(
+            self, fill_out, fill_cu, fill_src, fill_prev, fill_draft, fill_max, fill_to
+        ):
+            fill_deferred_decode_ids(
+                fill_out,
+                fill_cu,
+                fill_src,
+                fill_prev,
+                fill_draft,
+                max_tokens_per_seq=fill_max,
+                width=fill_to,
+            )
 
         # Status remapping addresses the whole batch, while the shared gather
         # above addresses only its decode region.
@@ -1295,11 +1312,34 @@ class ModelRunner:
         self._refuse_unrelayed_pp_taps(drafter)
         installer = mono_decode_installers.get(hf_config.architectures[0])
         if installer is not None:
-            self.model = resolve_obj_by_qualname(installer)(
-                self.model,
-                config,
-                drafter,
-                metadata_builder=self.attn_metadata_builder,
+            try:
+                installer_fn = resolve_obj_by_qualname(installer)
+            except ModuleNotFoundError as exc:
+                if not (
+                    installer.startswith("atom.models.muse_mono.")
+                    and (exc.name or "").startswith("atom.models.muse_mono")
+                ):
+                    raise
+                installer_fn = None
+            if installer_fn is not None:
+                self.model = installer_fn(
+                    self.model,
+                    config,
+                    drafter,
+                    metadata_builder=self.attn_metadata_builder,
+                )
+        self._muse_host_rt = None
+        if "MuseSparkForConditionalGeneration" in tuple(
+            getattr(hf_config, "architectures", ()) or ()
+        ):
+            try:
+                from atom.models.muse_mono.host.bind import attach_muse_host_runtime
+            except ImportError:
+                attach_muse_host_runtime = None
+            self._muse_host_rt = (
+                None
+                if attach_muse_host_runtime is None
+                else attach_muse_host_runtime(self)
             )
         self._bind_verify_head()
         self._init_dp_argmax_head()
@@ -3461,6 +3501,10 @@ class ModelRunner:
             ubatch_slices=forward_mode.ubatch_slices,
             pcp_groups=forward_mode.pcp_groups,
         )
+        if getattr(self, "_muse_host_rt", None) is not None:
+            getattr(self, "_muse_host_rt", None).flush_pending_fill(
+                self.tokenID_processor
+            )
         if spec_decode_indices is not None:
             sampled_ids = (
                 input_ids[attn_metadata.sampled_token_indices]
@@ -3654,7 +3698,18 @@ class ModelRunner:
         # The step's DP sync, identical on every rank, for readers after the
         # forward (the EPLB forward monitor: its prefill OR and token row).
         self.step_dp_sync = forward_mode.sync
-        token_group = self.h2d_groups["token_inputs"]
+        rt = getattr(self, "_muse_host_rt", None)
+        self._step_inputs_active = bool(
+            rt is not None and rt.step_inputs_active(self, batch, forward_mode)
+        )
+        if rt is not None:
+            rt.note_forward_mode(self, forward_mode)
+            rt.note_defer_fill(self, batch, forward_mode)
+        token_group = (
+            self.h2d_groups["step_inputs"]
+            if self._step_inputs_active
+            else self.h2d_groups["token_inputs"]
+        )
         spec_decode_indices = None
         temperatures, top_ks, top_ps, all_greedy, needs_independent_noise = (
             self.prepare_sample(batch, token_group, forward_mode.running_bs)
@@ -4586,9 +4641,11 @@ class ModelRunner:
 
         # An overridden step's outputs are ready on its output stream, before
         # the work it queued after them on this one.
-        self.forward_done_event.record(
-            None if self._served is None else self._served.output_stream
-        )
+        rt = getattr(self, "_muse_host_rt", None)
+        if rt is None or not rt.skip_forward_done(self):
+            self.forward_done_event.record(
+                None if self._served is None else self._served.output_stream
+            )
         if (
             self._pp_last_async_out
             and not need_logprobs
@@ -4601,37 +4658,69 @@ class ModelRunner:
             self._settle_outputs(self.tokenID_processor.is_deferred_out)
         # Capture before prepare_sampled_ids(), which advances self.prev_batch to current batch.
         prev_batch = self.tokenID_processor.prev_batch
-        token_id_dict, logprobs_map = self.tokenID_processor.prepare_sampled_ids(
-            batch,
-            sampled_tokens,
-            self.forward_done_event,
-            sampled_logprobs,
-            channel_states=channel_states,
-        )
+        if getattr(self, "_muse_host_rt", None) is not None:
+            token_id_dict, logprobs_map = getattr(
+                self, "_muse_host_rt", None
+            ).prepare_sampled_ids(
+                self, batch, sampled_tokens, sampled_logprobs, channel_states
+            )
+        else:
+            token_id_dict, logprobs_map = self.tokenID_processor.prepare_sampled_ids(
+                batch,
+                sampled_tokens,
+                self.forward_done_event,
+                sampled_logprobs,
+                channel_states=channel_states,
+            )
         req_ids_out = list(token_id_dict)
         token_ids_out = list(token_id_dict.values())
 
         draft_token_ids: np.ndarray | None = None
         next_token_ids = None
         if hasattr(self, "drafter"):
-            next_token_ids = torch.gather(
-                sampled_tokens.view(bs, batch.num_spec_step + 1),
-                1,
-                next_token_locs.view(-1, 1),
-            ).view(bs)
+            next_token_ids = None
+            if getattr(self, "_muse_host_rt", None) is not None:
+                next_token_ids = getattr(self, "_muse_host_rt", None).next_token_ids(
+                    self,
+                    batch,
+                    sampled_tokens,
+                    verified,
+                    spec_decode_metadata,
+                    next_token_locs,
+                )
+            if next_token_ids is None:
+                next_token_ids = torch.gather(
+                    sampled_tokens.view(bs, batch.num_spec_step + 1),
+                    1,
+                    next_token_locs.view(-1, 1),
+                ).view(bs)
         if self.tokenID_processor.is_deferred_out:
             if hasattr(self, "drafter"):
                 prev_rejected_num = self.tokenID_processor.prev_rejected_num
                 prev_bonus_num = self.tokenID_processor.prev_bonus_num
-                self.tokenID_processor.spec_status_queue.send(
-                    spec_counts, ready=self.forward_done_event
-                )
+                rt = getattr(self, "_muse_host_rt", None)
+                if rt is None or not rt.send_spec_status(self, spec_counts):
+                    self.tokenID_processor.spec_status_queue.send(
+                        spec_counts, ready=self.forward_done_event
+                    )
                 self.tokenID_processor.prev_token_ids = next_token_ids
                 # A producer that skips propose keeps the bookkeeping above:
                 # its next step reads `prev_token_ids` like any other's.
-                draft_token_ids = self._draft_or_commit(
-                    batch, hidden_states, next_token_ids, num_reject_tokens, anchors
-                )
+                if getattr(self, "_muse_host_rt", None) is not None:
+                    draft_token_ids = getattr(
+                        self, "_muse_host_rt", None
+                    ).draft_or_commit(
+                        self,
+                        batch,
+                        hidden_states,
+                        next_token_ids,
+                        num_reject_tokens,
+                        anchors,
+                    )
+                else:
+                    draft_token_ids = self._draft_or_commit(
+                        batch, hidden_states, next_token_ids, num_reject_tokens, anchors
+                    )
 
             elif prev_batch is not None:
                 prev_rejected_num = np.zeros(prev_batch.total_seqs_num, dtype=np.int32)
@@ -4833,6 +4922,28 @@ class ModelRunner:
         prepare_token_constraints(
             self, batch, get_forward_context().spec_decode_metadata
         )
+        if getattr(self, "_muse_host_rt", None) is not None:
+            handled, values = getattr(self, "_muse_host_rt", None).forward_unified(
+                self,
+                batch,
+                input_ids,
+                temperatures,
+                top_ks,
+                top_ps,
+                all_greedy,
+                needs_independent_noise,
+            )
+            if handled:
+                return values
+            if values is not None:
+                (
+                    input_ids,
+                    temperatures,
+                    top_ks,
+                    top_ps,
+                    all_greedy,
+                    needs_independent_noise,
+                ) = values
         hidden_states = self.run_model(input_ids, batch)
         # The status this step deferred (`prepare_model`), after the launch.
         if self.spec_status_deferred:
@@ -4910,10 +5021,17 @@ class ModelRunner:
         sampling = _step_sampling(
             batch, temperatures, top_ks, top_ps, all_greedy, needs_independent_noise
         )
+        lm_head_output = None
+        if getattr(self, "_muse_host_rt", None) is not None:
+            lm_head_output = getattr(self, "_muse_host_rt", None).run_lm_head_prelaunch(
+                self, batch, hidden_states, sampling, all_greedy
+            )
+        if lm_head_output is None:
+            lm_head_output = self.run_lm_head(batch, hidden_states, sampling)
         fwd_output = self.postprocess(
             batch,
             sampling,
-            self.run_lm_head(batch, hidden_states, sampling),
+            lm_head_output,
             hidden_states,
         )
 
@@ -5700,7 +5818,12 @@ class ModelRunner:
                         model_output = self.model(
                             input_ids[:running_tokens], model_positions
                         )
-                        outputs[:running_tokens] = model_output
+                        if getattr(self, "_muse_host_rt", None) is not None:
+                            getattr(self, "_muse_host_rt", None).write_outputs(
+                                model_output, outputs[:running_tokens]
+                            )
+                        else:
+                            outputs[:running_tokens] = model_output
                         head_warmed = None
                         if self.verify_head is not None:
                             # the head a step runs after this forward, warmed
@@ -5738,7 +5861,12 @@ class ModelRunner:
                             # The drafter's aux capture hook runs inside the
                             # forward and writes its own buffers (in-graph).
                             def full_forward(n=running_tokens, pos=model_positions):
-                                outputs[:n] = self.model(input_ids[:n], pos)
+                                out = self.model(input_ids[:n], pos)
+                                rt = getattr(self, "_muse_host_rt", None)
+                                if rt is not None:
+                                    rt.write_outputs(out, outputs[:n])
+                                else:
+                                    outputs[:n] = out
 
                             self.h2d_owner.check_sealed()
                             self.req_graph.record(
@@ -5831,10 +5959,22 @@ class ModelRunner:
                 ),
             )
 
+            if getattr(self, "_muse_host_rt", None) is not None:
+                getattr(self, "_muse_host_rt", None).record_unified_graph(
+                    self,
+                    (
+                        partial(build_capture, max_q_len=full_q_len)
+                        if supports_dynamic_q_len
+                        else build_capture
+                    ),
+                    full_q_len,
+                )
             # The captures and the calibration ran the model for real; take back
             # what they wrote into the cache before the first request is admitted.
             self.attn_metadata_builder.reset_cache_after_capture()
             self._diag_point("post_capture")
+            if getattr(self, "_muse_host_rt", None) is not None:
+                getattr(self, "_muse_host_rt", None).after_capture(self)
 
         if self.config.dcp_config.comm_backend == "mailbox":
             from atom.model_ops.dcp_ops import check_dcp_mailbox_launches

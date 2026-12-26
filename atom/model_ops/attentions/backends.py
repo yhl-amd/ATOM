@@ -818,7 +818,14 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
     ):
         """`stage_decode` (and a split decode's `stage_ubatch_decode`), the
         phase's uploads, then `finish_decode` (and `finish_ubatch_decode`)."""
-        group = self.model_runner.h2d_groups["decode_metadata"]
+        runner = self.model_runner
+        rt = getattr(self, "_muse_host_rt", None)
+        if rt is not None and getattr(runner, "_step_inputs_active", False):
+            group = runner.h2d_groups.get(
+                "step_inputs", runner.h2d_groups["decode_metadata"]
+            )
+        else:
+            group = runner.h2d_groups["decode_metadata"]
         attn_metadata, positions = self.stage_decode(
             batch, running_bs, running_tokens, max_seqlen_q, group
         )
@@ -832,8 +839,19 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
             if decode_ubatch_slices
             else ()
         )
-        for staged in (group, *ubatch_groups):
-            staged.publish()
+        if rt is not None and rt.prepare_decode_stage(
+            self,
+            batch,
+            running_bs,
+            running_tokens,
+            group,
+            ubatch_groups,
+            decode_ubatch_slices,
+        ):
+            pass
+        else:
+            for staged in (group, *ubatch_groups):
+                staged.publish()
         self.finish_decode(
             batch, attn_metadata, running_bs, running_tokens, max_seqlen_q
         )
@@ -1276,6 +1294,13 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         through `publish_query_metadata`.
         """
         var = self.model_runner.forward_vars
+        rt = getattr(self, "_muse_host_rt", None)
+        if rt is not None:
+            fast = rt.query_metadata_fast(
+                self, var, lengths, running_bs, running_tokens, decode_ubatch_slices
+            )
+            if fast is not None:
+                return fast
         build_query_layout(
             lengths,
             running_bs,
@@ -1797,7 +1822,11 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
             )
         if owner is not self:
             # Its step addressing reads the positions and rows staged above.
-            owner.stage_step(batch, running_bs, running_tokens)
+            rt = getattr(self, "_muse_host_rt", None)
+            if rt is not None:
+                rt.finish_decode_stage(self, owner, batch, running_bs, running_tokens)
+            else:
+                owner.stage_step(batch, running_bs, running_tokens)
         attn_metadata = built[0]
         if attn_metadata.batch_id_per_q_token is None:
             # Published with the query prefix (`prepare_query_metadata`).

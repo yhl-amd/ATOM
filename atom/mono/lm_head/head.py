@@ -489,6 +489,14 @@ def bind_verify_head(
         head.open_peers(tp.cpu_group, tp.rank_in_group)
         head.prepare(tp.cpu_group)
     except MonoUnsupported as why:  # every rank's alike
+        if getattr(lm_head, "logits_are_mapped", False):
+            try:
+                from atom.models.muse_mono.v2.lm_head import MuseV2VerifyHead
+
+                return MuseV2VerifyHead(fallback)
+            except (ImportError, MonoUnsupported) as exc:
+                logger.info("mono LM head not bound: %s (muse: %s)", why, exc)
+                return fallback
         logger.info("mono LM head not bound: %s", why)
         return fallback
     logger.info("mono LM head bound: up to %d tokens a step", head.max_num_tokens)
