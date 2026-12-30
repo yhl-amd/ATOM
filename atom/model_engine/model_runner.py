@@ -2164,26 +2164,35 @@ class ModelRunner:
         the target's own temperatures and filters
         (`DSparkLossless.bind_target`), `Sampler`'s samples (a
         prefill's next id) keep top-k ties as the verify's p_f does, and the
-        ratio verify is armed (scratch and compile). Its logits are the LM
-        head's, which keeps the hidden states' dtype, the one the drafter
+        ratio verify is armed (scratch and compile), and the verify head's
+        own ratio scratch with it (`VerifyHead.arm_ratio`). Its logits are the
+        LM head's, which keeps the hidden states' dtype, the one the drafter
         armed for (`lossless_unsupported_reason`)."""
         lossless = _draft_lossless(self)
         if lossless is not None:
             lossless.bind_target(self.forward_vars, self.drafter)
             self.sampler.keep_ties(self.forward_vars["top_ks"].gpu)
-            self.rejection_sampler.arm_ratio(
+            args = (
                 config.max_num_seqs,
                 self.drafter.mtp_k,
                 int(self.drafter.model.vocab_size),
                 config.torch_dtype,
                 self.device,
-                spec=lossless.ratio_spec,
-                vocab_shard_counts=lm_head_vocab_shard_counts(self.model),
+            )
+            kwargs = {
+                "spec": lossless.ratio_spec,
+                "vocab_shard_counts": lm_head_vocab_shard_counts(self.model),
                 # The draft q store's own width: a narrower candidate set
                 # (Muse Spark DFlash2's 16) is the scratch's and the warmup's
                 # build too.
-                num_q_candidates=int(lossless.q_store.ids.shape[1]),
-            )
+                "num_q_candidates": int(lossless.q_store.ids.shape[1]),
+            }
+            self.rejection_sampler.arm_ratio(*args, **kwargs)
+            # The loaded model's own head (mono wraps it as its ratio head);
+            # `_bind_verify_head` runs later.
+            head = getattr(self.model, "verify_head", None)
+            if head is not None:
+                head.arm_ratio(*args, **kwargs)
 
     def build_h2d_slot(self, variables, event, *, partial=False):
         owner = PublicationOwner(self.device, event, registry=self.publication_registry)
@@ -4811,12 +4820,12 @@ class ModelRunner:
     def _reserve_post_forward_descriptors(self) -> None:
         """Allocate the post-forward stores' pinned staging before serving
         (allocating it synchronizes), where they can occur: PAGE checkpoints
-        and a late prompt-end anchor, which only a P/D producer files
-        (`StateRebuild.late_anchor_tokens`, as `BlockManager` reads it)."""
+        and a late prompt-end anchor (`Config.late_anchor_tokens`, as
+        `BlockManager.late_anchor_tokens` reads it: a P/D producer's, or any
+        server of a kept offload-only ring)."""
         if self.state_runtime.checkpoint_spec is None:
             return
-        rebuild = self.config.state_rebuild
-        if rebuild is None or not rebuild.late_anchor_tokens:
+        if not self.config.late_anchor_tokens:
             return
         self.state_builder.reserve_checkpoint_descriptors(
             self._post_forward_descriptor_slots()

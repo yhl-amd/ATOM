@@ -269,7 +269,10 @@ def test_muse_spark_lm_head_declines_stock_argmax_picks(muse_mods):
 
 
 def test_build_verify_head_returns_none_when_mono_head_refuses(monkeypatch, muse_mods):
+    built = []
+
     def _refuse(*args, **kwargs):
+        built.append(kwargs)
         raise muse_mods.consensus.MonoUnsupported("refused in test")
 
     monkeypatch.setattr(muse_mods.v2_lm_head, "MuseV2VerifyHead", _refuse)
@@ -281,8 +284,9 @@ def test_build_verify_head_returns_none_when_mono_head_refuses(monkeypatch, muse
             8,
         ),
     )
-    fake_model = SimpleNamespace(lm_head=object())
+    fake_model = SimpleNamespace(lm_head=object(), verify_head=object())
     assert muse_mods._dispatch._build_verify_head(fake_model, SimpleNamespace()) is None
+    assert built == [{"ratio_head": fake_model.verify_head}]
 
 
 def test_verify_head_samples_step_declines_sampled_steps(monkeypatch, muse_mods):

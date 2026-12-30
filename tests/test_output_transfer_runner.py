@@ -545,10 +545,12 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
         model=torch.nn.Module(),
     )
     config = SimpleNamespace(max_num_seqs=8, torch_dtype=torch.bfloat16)
+    runner.model.verify_head = head = SimpleNamespace(arm_ratio=mock.Mock())
     runner_module.ModelRunner._arm_lossless(runner, config)
     if not armed:
         runner.sampler.keep_ties.assert_not_called()
         runner.rejection_sampler.arm_ratio.assert_not_called()
+        head.arm_ratio.assert_not_called()
         return
     lossless.bind_target.assert_called_once_with(runner.forward_vars, runner.drafter)
     runner.sampler.keep_ties.assert_called_once_with(top_ks.gpu)
@@ -562,6 +564,7 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
         vocab_shard_counts=(1,),
         num_q_candidates=16,
     )
+    assert head.arm_ratio.call_args == runner.rejection_sampler.arm_ratio.call_args
 
 
 def test_last_pp_stage_defers_ids_and_collects_them_in_order(cpu_processor):
@@ -706,8 +709,7 @@ def test_post_forward_copies_never_stage_through_builds_slot(ring):
     [
         (True, 16, True),  # PAGE checkpoints and a late window: a P/D producer
         (False, 16, False),  # no PAGE checkpoints
-        (True, 0, False),  # no late window: every other role (`state_rebuild`)
-        (True, None, False),  # no rebuilt state at all
+        (True, 0, False),  # no late window: every other role
     ],
 )
 @pytest.mark.parametrize("ring", [1, 4])
@@ -716,23 +718,13 @@ def test_the_post_forward_descriptors_are_reserved_where_late_anchors_are_filed(
 ):
     """`_reserve_post_forward_descriptors` (at KV allocation) pins exactly the
     slots the post-forward stores rotate through on a server that can file a
-    late anchor (a late window, which only a P/D producer's `state_rebuild`
-    sets), and none elsewhere: a slot reserved late would allocate, and
-    synchronize, inside a serving step."""
-    from atom.model_engine.per_request_state import StateRebuild
-
+    late anchor (`Config.late_anchor_tokens` > 0, as `BlockManager` reads it),
+    and none elsewhere: a slot reserved late would allocate, and synchronize,
+    inside a serving step."""
     reserved = []
     runner = SimpleNamespace(
         state_runtime=SimpleNamespace(checkpoint_spec=object() if page else None),
-        config=SimpleNamespace(
-            state_rebuild=(
-                None
-                if late is None
-                else StateRebuild(
-                    tokens=64, resume_read_tokens=48, late_anchor_tokens=late
-                )
-            ),
-        ),
+        config=SimpleNamespace(late_anchor_tokens=late),
         state_builder=SimpleNamespace(
             reserve_checkpoint_descriptors=lambda slots: reserved.append(list(slots))
         ),

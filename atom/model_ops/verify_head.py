@@ -82,6 +82,23 @@ class VerifyHead:
     def sample_token_ids(self, hidden: torch.Tensor):
         raise NotImplementedError
 
+    def arm_ratio(
+        self,
+        max_bs: int,
+        num_spec_steps: int,
+        vocab_size: int,
+        logits_dtype: torch.dtype,
+        device,
+        *,
+        spec,
+        vocab_shard_counts: tuple[int, ...] = (1,),
+        num_q_candidates: int | None = None,
+    ) -> None:
+        """Size any probability-ratio verify scratch the head owns, with the
+        arguments ``RejectionSampler.arm_ratio`` takes, once the lossless
+        draft is armed and before the KV cache is sized. A no-op on heads
+        that own none."""
+
     def samples_top_p(self, num_tokens: int) -> bool:
         """Whether a step of ``num_tokens`` tokens samples within each
         token's top-p."""
